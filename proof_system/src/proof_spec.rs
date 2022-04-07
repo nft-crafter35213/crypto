@@ -29,15 +29,7 @@ where
     E: PairingEngine,
     G: AffineCurve,
 {
-    pub fn new() -> Self {
-        Self {
-            statements: Statements::new(),
-            meta_statements: MetaStatements::new(),
-            context: None,
-        }
-    }
-
-    pub fn new_with_statements_and_meta_statements(
+    pub fn new(
         statements: Statements<E, G>,
         meta_statements: MetaStatements,
         context: Option<Vec<u8>>,
@@ -71,5 +63,19 @@ where
             }
         }
         true
+    }
+}
+
+impl<E, G> Default for ProofSpec<E, G>
+where
+    E: PairingEngine,
+    G: AffineCurve,
+{
+    fn default() -> Self {
+        Self {
+            statements: Statements::new(),
+            meta_statements: MetaStatements::new(),
+            context: None,
+        }
     }
 }

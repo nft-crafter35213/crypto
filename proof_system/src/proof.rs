@@ -30,7 +30,6 @@ use crate::sub_protocols::saver::SaverProtocol;
 use crate::sub_protocols::schnorr::SchnorrProtocol;
 use dock_crypto_utils::hashing_utils::field_elem_from_try_and_incr;
 use serde::{Deserialize, Serialize};
-pub use serialization::*;
 
 /// Created by the prover and verified by the verifier
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize, Serialize, Deserialize)]
@@ -293,7 +292,7 @@ where
                     StatementProof::PoKBBSSignatureG1(p) => {
                         let revealed_msg_ids = s.revealed_messages.keys().map(|k| *k).collect();
                         // Check witness equalities for this statement.
-                        for i in 0..s.params.supported_message_count() {
+                        for i in 0..s.signature_params.supported_message_count() {
                             let w_ref = (s_idx, i);
                             for j in 0..witness_equalities.len() {
                                 if witness_equalities[j].contains(&w_ref) {
@@ -310,7 +309,7 @@ where
                         }
                         p.challenge_contribution(
                             &s.revealed_messages,
-                            &s.params,
+                            &s.signature_params,
                             &mut challenge_bytes,
                         )?;
                     }
@@ -388,7 +387,7 @@ where
                 },
                 Statement::PedersenCommitment(s) => match proof {
                     StatementProof::PedersenCommitment(p) => {
-                        for i in 0..s.bases.len() {
+                        for i in 0..s.key.len() {
                             // Check witness equalities for this statement.
                             for j in 0..witness_equalities.len() {
                                 if witness_equalities[j].contains(&(s_idx, i)) {
@@ -405,7 +404,7 @@ where
                         }
 
                         SchnorrProtocol::compute_challenge_contribution(
-                            &s.bases,
+                            &s.key,
                             &s.commitment,
                             &p.t,
                             &mut challenge_bytes,
@@ -622,17 +621,5 @@ where
     /// is public anyway like when generating setup parameters or challenge
     fn generate_challenge_from_bytes(bytes: &[u8]) -> E::Fr {
         field_elem_from_try_and_incr::<E::Fr, D>(bytes)
-    }
-}
-
-mod serialization {
-    use super::*;
-
-    impl<E: PairingEngine, G: AffineCurve> CanonicalSerialize for StatementProof<E, G> {
-        impl_serialize!();
-    }
-
-    impl<E: PairingEngine, G: AffineCurve> CanonicalDeserialize for StatementProof<E, G> {
-        impl_deserialize!();
     }
 }
