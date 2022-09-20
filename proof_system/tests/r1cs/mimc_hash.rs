@@ -22,7 +22,9 @@ use test_utils::bbs_plus::*;
 use test_utils::{Fr, ProofG1};
 
 #[test]
-fn pok_of_bbs_plus_sig_and_knowledge_of_attribute_hash_preimage() {
+fn pok_of_bbs_plus_sig_and_knowledge_of_hash_preimage() {
+    // Prove knowledge of a signature and that a specific signed message's MiMC hash equals a public value
+
     let mut rng = StdRng::seed_from_u64(0u64);
     let msg_count = 5;
     let mut msgs: Vec<Fr> = (0..msg_count - 1)
@@ -31,14 +33,15 @@ fn pok_of_bbs_plus_sig_and_knowledge_of_attribute_hash_preimage() {
         .collect();
     msgs.push(Fr::from(105u64));
 
-    let msg_idx_to_hash = msg_count - 1;
+    // Message index that will be hashed
+    let msg_idx_to_hash = msg_count - 2;
 
     let (sig_params, sig_keypair, sig) = sig_setup_given_messages(&mut rng, &msgs);
 
     let commit_witness_count = 1;
-    // Circom code for following in tests/r1cs/circom/mimc_hash.circom
-    let r1cs_file_path = "tests/r1cs/circom/mimc_hash_bls12_381.r1cs";
-    let wasm_file_path = "tests/r1cs/circom/mimc_hash_bls12_381.wasm";
+    // Circom code for following in tests/r1cs/circom/circuits/mimc_hash.circom
+    let r1cs_file_path = "tests/r1cs/circom/bls12-381/mimc_hash_bls12_381.r1cs";
+    let wasm_file_path = "tests/r1cs/circom/bls12-381/mimc_hash_bls12_381.wasm";
     let circuit = CircomCircuit::<Bls12_381>::from_r1cs_file(abs_path(r1cs_file_path)).unwrap();
     let snark_pk = circuit
         .clone()
@@ -48,6 +51,7 @@ fn pok_of_bbs_plus_sig_and_knowledge_of_attribute_hash_preimage() {
     let r1cs = R1CS::from_file(abs_path(r1cs_file_path)).unwrap();
     let wasm_bytes = std::fs::read(abs_path(wasm_file_path)).unwrap();
 
+    // This is arbitrary
     let k = Fr::zero();
 
     // Output of MiMC hash. This should have been created by implementing the MiMC hash here
@@ -85,7 +89,7 @@ fn pok_of_bbs_plus_sig_and_knowledge_of_attribute_hash_preimage() {
 
     let mut meta_statements = MetaStatements::new();
     meta_statements.add_witness_equality(EqualWitnesses(
-        vec![(0, msg_count - 1), (1, 0)]
+        vec![(0, msg_idx_to_hash), (1, 0)]
             .into_iter()
             .collect::<BTreeSet<WitnessRef>>(),
     ));
@@ -104,7 +108,7 @@ fn pok_of_bbs_plus_sig_and_knowledge_of_attribute_hash_preimage() {
         msgs.clone().into_iter().enumerate().map(|t| t).collect(),
     ));
     let mut r1cs_wit = R1CSCircomWitness::<Bls12_381>::new();
-    r1cs_wit.set_private("in".to_string(), vec![msgs[msg_count - 1]]);
+    r1cs_wit.set_private("in".to_string(), vec![msgs[msg_idx_to_hash]]);
     r1cs_wit.set_private("k".to_string(), vec![k]);
     witnesses.add(Witness::R1CSLegoGroth16(r1cs_wit));
 
