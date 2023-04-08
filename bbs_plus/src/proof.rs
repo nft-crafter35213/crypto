@@ -1,4 +1,4 @@
-//! Proof of knowledge of the signature and corresponding messages as per section 4.5 of the paper
+//! Proof of knowledge of BBS+ signature and corresponding messages as per section 4.5 of the BBS+ paper
 //! # Examples
 //!
 //! Creating proof of knowledge of signature and verifying it:
@@ -58,7 +58,7 @@
 use crate::{
     error::BBSPlusError,
     prelude::PreparedPublicKeyG2,
-    setup::{PreparedSignatureParamsG1, SignatureParamsG1},
+    setup::{MultiMessageSignatureParams, PreparedSignatureParamsG1, SignatureParamsG1},
     signature::SignatureG1,
 };
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, Group, VariableBaseMSM};
@@ -83,7 +83,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Proof of knowledge of BBS+ signature in group G1
+/// Protocol to prove knowledge of BBS+ signature in group G1.
 /// The BBS+ signature proves validity of a set of messages {m_i}, i in I. This stateful protocol proves knowledge of such
 /// a signature whilst selectively disclosing only a subset of the messages, {m_i} for i in a disclosed set D. The
 /// protocol randomizes the initial BBS+ signature, then conducts 2 Schnorr PoK protocols to prove exponent knowledge
@@ -124,7 +124,7 @@ pub struct PoKOfSignatureG1Protocol<E: Pairing> {
     sc_wits_2: Vec<E::ScalarField>,
 }
 
-/// Proof of knowledge of the signature in G1. It contains the randomized signature, commitment (Schnorr step 1)
+/// Proof of knowledge of BBS+ signature in G1. It contains the randomized signature, commitment (Schnorr step 1)
 /// and response (Schnorr step 3) to both Schnorr protocols in `T_` and `sc_resp_`
 #[serde_as]
 #[derive(
@@ -245,6 +245,7 @@ impl<E: Pairing> PoKOfSignatureG1Protocol<E> {
         // Knowledge of all unrevealed messages `m_j` need to be proven in addition to knowledge of `-r3` and `s'`. Thus
         // all `m_j`, `-r3` and `s'` are the witnesses, while all `h_j`, `d`, `h_0` and `-g1 + \sum_{i \in D}(h_i*{-m_i})` is the instance.
 
+        // Iterator of tuples of form `(h_i, blinding_i, message_i)`
         let h_blinding_message = indexed_blindings
             .into_iter()
             .map(|(idx, blinding)| (params.h[idx], blinding, messages[idx]));

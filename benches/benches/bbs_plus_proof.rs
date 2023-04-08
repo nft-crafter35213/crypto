@@ -24,7 +24,8 @@ fn pok_sig_benchmark(c: &mut Criterion) {
         message_count_range,
         messages_range,
         params_range,
-        keypair_range
+        keypair_range,
+        generate_using_rng
     );
 
     let sigs_range = (0..message_count_range.len())
@@ -77,7 +78,7 @@ fn pok_sig_benchmark(c: &mut Criterion) {
         let params = &params_range[i];
         let sig = &sigs_range[i];
 
-        let mut prove_group = c.benchmark_group(format!("Creating proof for Proof-of-knowledge of signature and corresponding multi-message of size {}", count));
+        let mut prove_group = c.benchmark_group(format!("Creating proof for Proof-of-knowledge of BBS+ signature and corresponding multi-message of size {}", count));
         for (j, r_count) in k.iter().enumerate() {
             prove_group.bench_with_input(
                 BenchmarkId::from_parameter(format!("Revealing {} messages", r_count)),
@@ -151,7 +152,7 @@ fn pok_sig_benchmark(c: &mut Criterion) {
         let params = &params_range[i];
         let keypair = &keypair_range[i];
 
-        let mut verify_group = c.benchmark_group(format!("Verifying proof for Proof-of-knowledge of signature and corresponding multi-message of size {}", count));
+        let mut verify_group = c.benchmark_group(format!("Verifying proof for Proof-of-knowledge of BBS+ signature and corresponding multi-message of size {}", count));
         for j in 0..revealed_indices_range[i].len() {
             verify_group.bench_with_input(
                 BenchmarkId::from_parameter(format!(
