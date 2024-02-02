@@ -26,7 +26,7 @@ use crate::cls_range_proof::{
     util::{check_commitment, get_range_and_randomness_multiple},
 };
 
-#[derive(Clone, PartialEq, Eq, Debug, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CLSRangeProofProtocol<E: Pairing> {
     pub base: u16,
     pub digits: Vec<E::ScalarField>,
@@ -134,16 +134,16 @@ impl<E: Pairing> CLSRangeProofProtocol<E> {
             let digits = cfg_into_iter!(digits)
                 .map(|d| E::ScalarField::from(d))
                 .collect::<Vec<_>>();
-            let t = n_rand(rng, l).collect::<Vec<_>>();
+            let t = n_rand(rng, l).collect::<Vec<E::ScalarField>>();
             let v = n_rand(rng, l).collect::<Vec<_>>();
             let V = randomize_sigs!(&digits, &v, &params);
 
             let a = cfg_into_iter!(0..l as usize)
                 .map(|i| {
                     E::pairing(
-                        E::G1Prepared::from(V[i] * -s[i]),
+                        E::G1Prepared::from(V[i] * s[i]),
                         params.bb_sig_params.g2_prepared.clone(),
-                    ) + params.bb_sig_params.g1g2.mul(t[i])
+                    ) + params.bb_sig_params.g1g2.mul(-t[i])
                 })
                 .collect::<Vec<_>>();
             Ok(Self {
@@ -191,9 +191,6 @@ impl<E: Pairing> CLSRangeProofProtocol<E> {
         let params = params.into();
         params.serialize_for_schnorr_protocol(&mut writer)?;
         comm_key.serialize_compressed(&mut writer)?;
-        for sig in &params.sigs {
-            sig.0.serialize_compressed(&mut writer)?;
-        }
         commitment.serialize_compressed(&mut writer)?;
         for V_i in V {
             V_i.serialize_compressed(&mut writer)?;
@@ -218,19 +215,7 @@ impl<E: Pairing> CLSRangeProof<E> {
     ) -> Result<(), SmcRangeProofError> {
         let params = params.into();
 
-        self.non_crypto_validate(min, max, &params)?;
-
-        check_commitment::<E>(
-            self.base,
-            &self.z_sigma,
-            &self.z_r,
-            &self.D,
-            min,
-            max,
-            commitment,
-            challenge,
-            comm_key,
-        )?;
+        self.verify_except_pairings(commitment, challenge, min, max, comm_key, &params)?;
 
         let (yc_sigma, lhs) = self.compute_for_pairing_check(challenge, &params);
         for i in 0..self.V.len() {
@@ -257,19 +242,7 @@ impl<E: Pairing> CLSRangeProof<E> {
     ) -> Result<(), SmcRangeProofError> {
         let params = params.into();
 
-        self.non_crypto_validate(min, max, &params)?;
-
-        check_commitment::<E>(
-            self.base,
-            &self.z_sigma,
-            &self.z_r,
-            &self.D,
-            min,
-            max,
-            commitment,
-            challenge,
-            comm_key,
-        )?;
+        self.verify_except_pairings(commitment, challenge, min, max, comm_key, &params)?;
 
         let (yc_sigma, lhs) = self.compute_for_pairing_check(challenge, &params);
         for i in 0..self.V.len() {
@@ -290,10 +263,13 @@ impl<E: Pairing> CLSRangeProof<E> {
         )
     }
 
-    fn non_crypto_validate(
+    pub fn verify_except_pairings(
         &self,
+        commitment: &E::G1Affine,
+        challenge: &E::ScalarField,
         min: u64,
         max: u64,
+        comm_key: &MemberCommitmentKey<E::G1Affine>,
         params: &SetMembershipCheckParamsWithPairing<E>,
     ) -> Result<(), SmcRangeProofError> {
         params.validate_base(self.base)?;
@@ -303,7 +279,17 @@ impl<E: Pairing> CLSRangeProof<E> {
                 min, max
             )));
         }
-        Ok(())
+        check_commitment::<E>(
+            self.base,
+            &self.z_sigma,
+            &self.z_r,
+            &self.D,
+            min,
+            max,
+            commitment,
+            challenge,
+            comm_key,
+        )
     }
 
     fn compute_for_pairing_check(
@@ -319,10 +305,10 @@ impl<E: Pairing> CLSRangeProof<E> {
             &self.z_sigma,
         );
         let lhs = cfg_into_iter!(0..self.V.len())
-            .map(|i| self.a[i] - (params.bb_sig_params.g1g2 * self.z_v[i]))
+            .map(|i| self.a[i] + (params.bb_sig_params.g1g2 * self.z_v[i]))
             .collect::<Vec<_>>();
         let yc_sigma = cfg_into_iter!(0..g2_z_sigma.len())
-            .map(|i| yc - g2_z_sigma[i])
+            .map(|i| yc + g2_z_sigma[i])
             .collect::<Vec<_>>();
         (yc_sigma, lhs)
     }
@@ -393,10 +379,6 @@ mod tests {
     #[test]
     fn cls_range_proof() {
         let mut rng = StdRng::seed_from_u64(0u64);
-        let mut proving_time = Duration::default();
-        let mut verifying_time = Duration::default();
-        let mut verifying_with_rpc_time = Duration::default();
-        let mut num_proofs = 0;
 
         for base in [2, 4, 8, 16] {
             let (params, _) = SetMembershipCheckParams::<Bls12_381>::new_for_range_proof::<
@@ -409,6 +391,12 @@ mod tests {
             params_with_pairing.verify().unwrap();
 
             let comm_key = MemberCommitmentKey::<G1Affine>::generate_using_rng(&mut rng);
+
+            let mut proving_time = Duration::default();
+            let mut verifying_time = Duration::default();
+            let mut verifying_with_rpc_time = Duration::default();
+            let mut proof_size = 0;
+            let mut num_proofs = 0;
 
             for _ in 0..5 {
                 let mut a = [
@@ -539,11 +527,15 @@ mod tests {
                         .unwrap();
                     verifying_with_rpc_time += start.elapsed();
 
+                    let mut bytes = vec![];
+                    proof.serialize_compressed(&mut bytes).unwrap();
+                    proof_size = bytes.len();
+
                     num_proofs += 1;
                 }
             }
-        }
 
-        println!("For {} proofs, proving_time={:?}, verifying_time={:?} and verifying using randomized pairing checker time {:?}", num_proofs, proving_time, verifying_time, verifying_with_rpc_time);
+            println!("For base={} and {} proofs, proof size = {}, average proving time={:?}, average verifying time={:?} and average verifying time using randomized pairing checker {:?}", base, num_proofs, proof_size, proving_time/num_proofs, verifying_time/num_proofs, verifying_with_rpc_time/num_proofs);
+        }
     }
 }

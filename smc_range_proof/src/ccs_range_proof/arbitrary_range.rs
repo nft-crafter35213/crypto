@@ -1,5 +1,7 @@
 //! Range proof protocol as described in section 4.4 of the paper [Efficient Protocols for Set Membership and Range Proofs](https://link.springer.com/chapter/10.1007/978-3-540-89255-7_15).
-//! Considers an arbitrary range `[min, max)`
+//! Considers an arbitrary range `[min, max)`. This essentially executes 2 instances of the protocol for perfect range `[0, u^l)`
+//! A difference with the paper is that a single `D` is created in the paper which can lead to the verifier learning that some digits
+//! are same in values in those 2 protocols
 
 use crate::{
     ccs_set_membership::setup::SetMembershipCheckParamsWithPairing, common::MemberCommitmentKey,
@@ -12,16 +14,17 @@ use ark_ec::{
 
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::{cfg_into_iter, format, io::Write, ops::Mul, rand::RngCore, vec::Vec, UniformRand};
-use dock_crypto_utils::{misc::n_rand, msm::WindowTable};
+use dock_crypto_utils::{expect_equality, misc::n_rand, msm::WindowTable};
 
 use crate::ccs_range_proof::util::{check_commitment_for_arbitrary_range, find_l_greater_than};
 use dock_crypto_utils::randomized_pairing_check::RandomizedPairingChecker;
+
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::common::padded_base_n_digits_as_field_elements;
 
-#[derive(Clone, PartialEq, Eq, Debug, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CCSArbitraryRangeProofProtocol<E: Pairing> {
     pub base: u16,
     pub digits_min: Vec<E::ScalarField>,
@@ -33,9 +36,12 @@ pub struct CCSArbitraryRangeProofProtocol<E: Pairing> {
     pub V_max: Vec<E::G1Affine>,
     pub a_min: Vec<PairingOutput<E>>,
     pub a_max: Vec<PairingOutput<E>>,
-    pub D: E::G1Affine,
-    pub m: E::ScalarField,
-    pub s: Vec<E::ScalarField>,
+    pub D_min: E::G1Affine,
+    pub m_min: E::ScalarField,
+    pub s_min: Vec<E::ScalarField>,
+    pub D_max: E::G1Affine,
+    pub m_max: E::ScalarField,
+    pub s_max: Vec<E::ScalarField>,
     pub t_min: Vec<E::ScalarField>,
     pub t_max: Vec<E::ScalarField>,
 }
@@ -47,12 +53,14 @@ pub struct CCSArbitraryRangeProof<E: Pairing> {
     pub V_max: Vec<E::G1Affine>,
     pub a_min: Vec<PairingOutput<E>>,
     pub a_max: Vec<PairingOutput<E>>,
-    pub D: E::G1Affine,
+    pub D_min: E::G1Affine,
+    pub D_max: E::G1Affine,
     pub z_v_min: Vec<E::ScalarField>,
     pub z_v_max: Vec<E::ScalarField>,
     pub z_sigma_min: Vec<E::ScalarField>,
     pub z_sigma_max: Vec<E::ScalarField>,
-    pub z_r: E::ScalarField,
+    pub z_r_min: E::ScalarField,
+    pub z_r_max: E::ScalarField,
 }
 
 impl<E: Pairing> CCSArbitraryRangeProofProtocol<E> {
@@ -107,9 +115,15 @@ impl<E: Pairing> CCSArbitraryRangeProofProtocol<E> {
 
         let l = find_l_greater_than(max, base) as usize;
 
-        let m = E::ScalarField::rand(rng);
-        let s = n_rand(rng, l).collect::<Vec<E::ScalarField>>();
-        let D = comm_key.commit_decomposed(base, &s, &m);
+        // Different randomizer vectors `s_min` and `s_max` are chosen to avoid leaking
+        // the information that some digits are potentially same at the same indices, i.e
+        // `z_sigma_min_i = z_sigma_max_i` if same `s_min` and `s_max` were used when `digits_min_i = digits_max_i`
+        let m_min = E::ScalarField::rand(rng);
+        let s_min = n_rand(rng, l).collect::<Vec<E::ScalarField>>();
+        let D_min = comm_key.commit_decomposed(base, &s_min, &m_min);
+        let m_max = E::ScalarField::rand(rng);
+        let s_max = n_rand(rng, l).collect::<Vec<E::ScalarField>>();
+        let D_max = comm_key.commit_decomposed(base, &s_max, &m_max);
 
         let digits_min = padded_base_n_digits_as_field_elements(value - min, base, l);
         let digits_max = padded_base_n_digits_as_field_elements(
@@ -118,14 +132,14 @@ impl<E: Pairing> CCSArbitraryRangeProofProtocol<E> {
             l,
         );
 
-        let t_min = n_rand(rng, l).collect::<Vec<_>>();
-        let t_max = n_rand(rng, l).collect::<Vec<_>>();
+        let t_min = n_rand(rng, l).collect::<Vec<E::ScalarField>>();
+        let t_max = n_rand(rng, l).collect::<Vec<E::ScalarField>>();
         let v_min = n_rand(rng, l).collect::<Vec<_>>();
         let v_max = n_rand(rng, l).collect::<Vec<_>>();
 
         // Randomize all signatures. Different randomizer vectors `v_min` and `v_max` are chosen to avoid leaking
         // the information that some digits are potentially same at the same indices, i.e
-        // `V_min_i = V_max_i` if same `v_min` and `v_min` were used when `A_min_i = A_max_i`
+        // `V_min_i = V_max_i` if same `v_min` and `v_max` were used when `A_min_i = A_max_i`
 
         // V_min_i = A_min * v_min_i
         let V_min = randomize_sigs!(&digits_min, &v_min, &params);
@@ -135,17 +149,17 @@ impl<E: Pairing> CCSArbitraryRangeProofProtocol<E> {
         let a_min = cfg_into_iter!(0..l)
             .map(|i| {
                 E::pairing(
-                    E::G1Prepared::from(V_min[i] * -s[i]),
+                    E::G1Prepared::from(V_min[i] * s_min[i]),
                     params.bb_sig_params.g2_prepared.clone(),
-                ) + params.bb_sig_params.g1g2.mul(t_min[i])
+                ) + params.bb_sig_params.g1g2.mul(-t_min[i])
             })
             .collect::<Vec<_>>();
         let a_max = cfg_into_iter!(0..l)
             .map(|i| {
                 E::pairing(
-                    E::G1Prepared::from(V_max[i] * -s[i]),
+                    E::G1Prepared::from(V_max[i] * s_max[i]),
                     params.bb_sig_params.g2_prepared.clone(),
-                ) + params.bb_sig_params.g1g2.mul(t_max[i])
+                ) + params.bb_sig_params.g1g2.mul(-t_max[i])
             })
             .collect::<Vec<_>>();
 
@@ -160,9 +174,12 @@ impl<E: Pairing> CCSArbitraryRangeProofProtocol<E> {
             V_max: E::G1::normalize_batch(&V_max),
             a_min,
             a_max,
-            D,
-            m,
-            s,
+            D_min,
+            m_min,
+            s_min,
+            D_max,
+            m_max,
+            s_max,
             t_min,
             t_max,
         })
@@ -180,7 +197,8 @@ impl<E: Pairing> CCSArbitraryRangeProofProtocol<E> {
             &self.V_max,
             &self.a_min,
             &self.a_max,
-            &self.D,
+            &self.D_min,
+            &self.D_max,
             commitment,
             comm_key,
             params,
@@ -197,7 +215,8 @@ impl<E: Pairing> CCSArbitraryRangeProofProtocol<E> {
         V_max: &[E::G1Affine],
         a_min: &[PairingOutput<E>],
         a_max: &[PairingOutput<E>],
-        D: &E::G1Affine,
+        D_min: &E::G1Affine,
+        D_max: &E::G1Affine,
         commitment: &E::G1Affine,
         comm_key: &MemberCommitmentKey<E::G1Affine>,
         params: impl Into<SetMembershipCheckParamsWithPairing<E>>,
@@ -206,9 +225,6 @@ impl<E: Pairing> CCSArbitraryRangeProofProtocol<E> {
         let params = params.into();
         params.serialize_for_schnorr_protocol(&mut writer)?;
         comm_key.serialize_compressed(&mut writer)?;
-        for sig in &params.sigs {
-            sig.0.serialize_compressed(&mut writer)?;
-        }
         commitment.serialize_compressed(&mut writer)?;
         for V_i in V_min {
             V_i.serialize_compressed(&mut writer)?;
@@ -222,7 +238,8 @@ impl<E: Pairing> CCSArbitraryRangeProofProtocol<E> {
         for a_i in a_max {
             a_i.serialize_compressed(&mut writer)?;
         }
-        D.serialize_compressed(&mut writer)?;
+        D_min.serialize_compressed(&mut writer)?;
+        D_max.serialize_compressed(&mut writer)?;
         Ok(())
     }
 }
@@ -238,39 +255,34 @@ impl<E: Pairing> CCSArbitraryRangeProof<E> {
         params: impl Into<SetMembershipCheckParamsWithPairing<E>>,
     ) -> Result<(), SmcRangeProofError> {
         let params = params.into();
-        self.non_crypto_validate(min, max, &params)?;
-        check_commitment_for_arbitrary_range::<E>(
-            self.base,
-            &self.z_sigma_min,
-            &self.z_sigma_max,
-            &self.z_r,
-            &self.D,
-            min,
-            max,
-            commitment,
-            challenge,
-            comm_key,
-        )?;
+        self.verify_except_pairings(commitment, challenge, min, max, comm_key, &params)?;
 
         let (yc_sigma_min, yc_sigma_max, lhs_min, lhs_max) =
             self.compute_for_pairing_check(challenge, &params);
 
-        for i in 0..self.V_min.len() {
-            let rhs = E::pairing(
-                E::G1Prepared::from(self.V_min[i]),
-                E::G2Prepared::from(yc_sigma_min[i]),
-            );
-            if lhs_min[i] != rhs {
-                return Err(SmcRangeProofError::InvalidRangeProof);
-            }
-            let rhs = E::pairing(
-                E::G1Prepared::from(self.V_max[i]),
-                E::G2Prepared::from(yc_sigma_max[i]),
-            );
-            if lhs_max[i] != rhs {
-                return Err(SmcRangeProofError::InvalidRangeProof);
-            }
+        if cfg_into_iter!(0..self.V_min.len())
+            .map(|i| {
+                let rhs = E::pairing(
+                    E::G1Prepared::from(self.V_min[i]),
+                    E::G2Prepared::from(yc_sigma_min[i]),
+                );
+                if lhs_min[i] != rhs {
+                    return false;
+                }
+                let rhs = E::pairing(
+                    E::G1Prepared::from(self.V_max[i]),
+                    E::G2Prepared::from(yc_sigma_max[i]),
+                );
+                if lhs_max[i] != rhs {
+                    return false;
+                }
+                return true;
+            })
+            .any(|r| r == false)
+        {
+            return Err(SmcRangeProofError::InvalidRangeProof);
         }
+
         Ok(())
     }
 
@@ -285,19 +297,7 @@ impl<E: Pairing> CCSArbitraryRangeProof<E> {
         pairing_checker: &mut RandomizedPairingChecker<E>,
     ) -> Result<(), SmcRangeProofError> {
         let params = params.into();
-        self.non_crypto_validate(min, max, &params)?;
-        check_commitment_for_arbitrary_range::<E>(
-            self.base,
-            &self.z_sigma_min,
-            &self.z_sigma_max,
-            &self.z_r,
-            &self.D,
-            min,
-            max,
-            commitment,
-            challenge,
-            comm_key,
-        )?;
+        self.verify_except_pairings(commitment, challenge, min, max, comm_key, &params)?;
         let (yc_sigma_min, yc_sigma_max, lhs_min, lhs_max) =
             self.compute_for_pairing_check(challenge, &params);
 
@@ -328,7 +328,8 @@ impl<E: Pairing> CCSArbitraryRangeProof<E> {
             &self.V_max,
             &self.a_min,
             &self.a_max,
-            &self.D,
+            &self.D_min,
+            &self.D_max,
             commitment,
             comm_key,
             params,
@@ -336,10 +337,13 @@ impl<E: Pairing> CCSArbitraryRangeProof<E> {
         )
     }
 
-    fn non_crypto_validate(
+    pub fn verify_except_pairings(
         &self,
+        commitment: &E::G1Affine,
+        challenge: &E::ScalarField,
         min: u64,
         max: u64,
+        comm_key: &MemberCommitmentKey<E::G1Affine>,
         params: &SetMembershipCheckParamsWithPairing<E>,
     ) -> Result<(), SmcRangeProofError> {
         if min >= max {
@@ -350,13 +354,50 @@ impl<E: Pairing> CCSArbitraryRangeProof<E> {
         }
         params.validate_base(self.base)?;
         let l = find_l_greater_than(max, self.base) as usize;
-        assert_eq!(self.V_min.len(), l);
-        assert_eq!(self.V_max.len(), l);
-        assert_eq!(self.a_min.len(), l);
-        assert_eq!(self.a_max.len(), l);
-        assert_eq!(self.z_sigma_min.len(), l);
-        assert_eq!(self.z_sigma_max.len(), l);
-        Ok(())
+        expect_equality!(
+            self.V_min.len(),
+            l,
+            SmcRangeProofError::ProofShorterThanExpected
+        );
+        expect_equality!(
+            self.V_max.len(),
+            l,
+            SmcRangeProofError::ProofShorterThanExpected
+        );
+        expect_equality!(
+            self.a_min.len(),
+            l,
+            SmcRangeProofError::ProofShorterThanExpected
+        );
+        expect_equality!(
+            self.a_max.len(),
+            l,
+            SmcRangeProofError::ProofShorterThanExpected
+        );
+        expect_equality!(
+            self.z_sigma_min.len(),
+            l,
+            SmcRangeProofError::ProofShorterThanExpected
+        );
+        expect_equality!(
+            self.z_sigma_max.len(),
+            l,
+            SmcRangeProofError::ProofShorterThanExpected
+        );
+        check_commitment_for_arbitrary_range::<E>(
+            self.base,
+            &self.z_sigma_min,
+            &self.z_sigma_max,
+            &self.z_r_min,
+            &self.z_r_max,
+            &self.D_min,
+            &self.D_max,
+            min,
+            max,
+            commitment,
+            challenge,
+            comm_key,
+        )
     }
 
     fn compute_for_pairing_check(
@@ -382,16 +423,16 @@ impl<E: Pairing> CCSArbitraryRangeProof<E> {
         let g2_z_sigma_max = table.multiply_many(&self.z_sigma_max);
 
         let lhs_min = cfg_into_iter!(0..self.V_min.len())
-            .map(|i| self.a_min[i] - (params.bb_sig_params.g1g2 * self.z_v_min[i]))
+            .map(|i| self.a_min[i] + (params.bb_sig_params.g1g2 * self.z_v_min[i]))
             .collect::<Vec<_>>();
         let lhs_max = cfg_into_iter!(0..self.V_max.len())
-            .map(|i| self.a_max[i] - (params.bb_sig_params.g1g2 * self.z_v_max[i]))
+            .map(|i| self.a_max[i] + (params.bb_sig_params.g1g2 * self.z_v_max[i]))
             .collect::<Vec<_>>();
         let yc_sigma_min = cfg_into_iter!(0..g2_z_sigma_min.len())
-            .map(|i| yc - g2_z_sigma_min[i])
+            .map(|i| yc + g2_z_sigma_min[i])
             .collect::<Vec<_>>();
         let yc_sigma_max = cfg_into_iter!(0..g2_z_sigma_max.len())
-            .map(|i| yc - g2_z_sigma_max[i])
+            .map(|i| yc + g2_z_sigma_max[i])
             .collect::<Vec<_>>();
 
         (yc_sigma_min, yc_sigma_max, lhs_min, lhs_max)
@@ -415,12 +456,13 @@ mod tests {
     fn range_proof_for_arbitrary_range() {
         let mut rng = StdRng::seed_from_u64(0u64);
 
-        let mut proving_time = Duration::default();
-        let mut verifying_time = Duration::default();
-        let mut verifying_with_rpc_time = Duration::default();
-        let mut num_proofs = 0;
-
         for base in [2, 4, 8, 16] {
+            let mut proving_time = Duration::default();
+            let mut verifying_time = Duration::default();
+            let mut verifying_with_rpc_time = Duration::default();
+            let mut num_proofs = 0;
+            let mut proof_size = 0;
+
             let (params, _) = SetMembershipCheckParams::<Bls12_381>::new_for_range_proof::<
                 _,
                 Blake2b512,
@@ -567,11 +609,15 @@ mod tests {
                         .unwrap();
                     verifying_with_rpc_time += start.elapsed();
 
+                    let mut bytes = vec![];
+                    proof.serialize_compressed(&mut bytes).unwrap();
+                    proof_size = bytes.len();
+
                     num_proofs += 1;
                 }
             }
-        }
 
-        println!("For {} proofs, proving_time={:?}, verifying_time={:?} and verifying using randomized pairing checker time {:?}", num_proofs, proving_time, verifying_time, verifying_with_rpc_time);
+            println!("For base={} and {} proofs, proof size = {}, average proving time={:?}, average verifying time={:?} and average verifying time using randomized pairing checker={:?}", base, num_proofs, proof_size, proving_time/num_proofs, verifying_time/num_proofs, verifying_with_rpc_time/num_proofs);
+        }
     }
 }

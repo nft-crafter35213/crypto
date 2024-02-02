@@ -1,5 +1,6 @@
 //! Range proof protocol as described in Fig.3 of the paper [Efficient Protocols for Set Membership and Range Proofs](https://link.springer.com/chapter/10.1007/978-3-540-89255-7_15).
 //! Considers a perfect-range, i.e. range of the form `[0, u^l)` where `u` is the base and the upper bound is a power of the base.
+//! The calculations are changed a bit to be consistent with other instances of Schnorr protocol in this project.
 
 use crate::{
     ccs_set_membership::setup::SetMembershipCheckParamsWithPairing, common::MemberCommitmentKey,
@@ -12,16 +13,19 @@ use ark_ec::{
 
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::{cfg_into_iter, io::Write, ops::Mul, rand::RngCore, vec::Vec, UniformRand};
-use dock_crypto_utils::{misc::n_rand, msm::multiply_field_elems_with_same_group_elem};
+use dock_crypto_utils::{
+    expect_equality, misc::n_rand, msm::multiply_field_elems_with_same_group_elem,
+};
 
 use crate::common::padded_base_n_digits_as_field_elements;
 use dock_crypto_utils::randomized_pairing_check::RandomizedPairingChecker;
 
 use crate::ccs_range_proof::util::{check_commitment_for_prefect_range, find_l};
+
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-#[derive(Clone, PartialEq, Eq, Debug, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CCSPerfectRangeProofProtocol<E: Pairing> {
     pub base: u16,
     pub digits: Vec<E::ScalarField>,
@@ -88,15 +92,16 @@ impl<E: Pairing> CCSPerfectRangeProofProtocol<E> {
         let D = comm_key.commit_decomposed(base, &s, &m);
 
         let digits = padded_base_n_digits_as_field_elements(value, base, l);
-        let t = n_rand(rng, l).collect::<Vec<_>>();
+        let t = n_rand(rng, l).collect::<Vec<E::ScalarField>>();
         let v = n_rand(rng, l).collect::<Vec<_>>();
         let V = randomize_sigs!(&digits, &v, &params);
+        // Following is different from the paper, the paper has `-s` and `t` but here its opposite
         let a = cfg_into_iter!(0..l)
             .map(|i| {
                 E::pairing(
-                    E::G1Prepared::from(V[i] * -s[i]),
+                    E::G1Prepared::from(V[i] * s[i]),
                     params.bb_sig_params.g2_prepared.clone(),
-                ) + params.bb_sig_params.g1g2.mul(t[i])
+                ) + params.bb_sig_params.g1g2.mul(-t[i])
             })
             .collect::<Vec<_>>();
         Ok(Self {
@@ -141,9 +146,6 @@ impl<E: Pairing> CCSPerfectRangeProofProtocol<E> {
         let params = params.into();
         params.serialize_for_schnorr_protocol(&mut writer)?;
         comm_key.serialize_compressed(&mut writer)?;
-        for sig in &params.sigs {
-            sig.0.serialize_compressed(&mut writer)?;
-        }
         commitment.serialize_compressed(&mut writer)?;
         for V_i in V {
             V_i.serialize_compressed(&mut writer)?;
@@ -166,26 +168,20 @@ impl<E: Pairing> CCSPerfectRangeProof<E> {
         params: impl Into<SetMembershipCheckParamsWithPairing<E>>,
     ) -> Result<(), SmcRangeProofError> {
         let params = params.into();
-        self.non_crypto_validate(max, &params)?;
-        check_commitment_for_prefect_range::<E>(
-            self.base,
-            &self.z_sigma,
-            &self.z_r,
-            &self.D,
-            commitment,
-            challenge,
-            comm_key,
-        )?;
+        self.verify_except_pairings(commitment, challenge, max, comm_key, &params)?;
 
         let (yc_sigma, lhs) = self.compute_for_pairing_check(challenge, &params);
-        for i in 0..self.V.len() {
-            let rhs = E::pairing(
-                E::G1Prepared::from(self.V[i]),
-                E::G2Prepared::from(yc_sigma[i]),
-            );
-            if lhs[i] != rhs {
-                return Err(SmcRangeProofError::InvalidRangeProof);
-            }
+        if cfg_into_iter!(0..self.V.len())
+            .map(|i| {
+                let rhs = E::pairing(
+                    E::G1Prepared::from(self.V[i]),
+                    E::G2Prepared::from(yc_sigma[i]),
+                );
+                lhs[i] == rhs
+            })
+            .any(|r| r == false)
+        {
+            return Err(SmcRangeProofError::InvalidRangeProof);
         }
         Ok(())
     }
@@ -200,8 +196,46 @@ impl<E: Pairing> CCSPerfectRangeProof<E> {
         pairing_checker: &mut RandomizedPairingChecker<E>,
     ) -> Result<(), SmcRangeProofError> {
         let params = params.into();
-        self.non_crypto_validate(max, &params)?;
+        self.verify_except_pairings(commitment, challenge, max, comm_key, &params)?;
 
+        let (yc_sigma, lhs) = self.compute_for_pairing_check(challenge, &params);
+
+        for i in 0..self.V.len() {
+            pairing_checker.add_multiple_sources_and_target(&[self.V[i]], &[yc_sigma[i]], &lhs[i]);
+        }
+        Ok(())
+    }
+
+    pub fn verify_except_pairings(
+        &self,
+        commitment: &E::G1Affine,
+        challenge: &E::ScalarField,
+        max: u64,
+        comm_key: &MemberCommitmentKey<E::G1Affine>,
+        params: &SetMembershipCheckParamsWithPairing<E>,
+    ) -> Result<(), SmcRangeProofError> {
+        params.validate_base(self.base)?;
+        let l = find_l(max, self.base) as usize;
+        expect_equality!(
+            self.V.len(),
+            l,
+            SmcRangeProofError::ProofShorterThanExpected
+        );
+        expect_equality!(
+            self.a.len(),
+            l,
+            SmcRangeProofError::ProofShorterThanExpected
+        );
+        expect_equality!(
+            self.z_v.len(),
+            l,
+            SmcRangeProofError::ProofShorterThanExpected
+        );
+        expect_equality!(
+            self.z_sigma.len(),
+            l,
+            SmcRangeProofError::ProofShorterThanExpected
+        );
         check_commitment_for_prefect_range::<E>(
             self.base,
             &self.z_sigma,
@@ -210,14 +244,7 @@ impl<E: Pairing> CCSPerfectRangeProof<E> {
             commitment,
             challenge,
             comm_key,
-        )?;
-
-        let (yc_sigma, lhs) = self.compute_for_pairing_check(challenge, &params);
-
-        for i in 0..self.V.len() {
-            pairing_checker.add_multiple_sources_and_target(&[self.V[i]], &[yc_sigma[i]], &lhs[i]);
-        }
-        Ok(())
+        )
     }
 
     pub fn challenge_contribution<W: Write>(
@@ -232,20 +259,6 @@ impl<E: Pairing> CCSPerfectRangeProof<E> {
         )
     }
 
-    fn non_crypto_validate(
-        &self,
-        max: u64,
-        params: &SetMembershipCheckParamsWithPairing<E>,
-    ) -> Result<(), SmcRangeProofError> {
-        params.validate_base(self.base)?;
-        let l = find_l(max, self.base) as usize;
-        assert_eq!(self.V.len(), l);
-        assert_eq!(self.a.len(), l);
-        assert_eq!(self.z_v.len(), l);
-        assert_eq!(self.z_sigma.len(), l);
-        Ok(())
-    }
-
     fn compute_for_pairing_check(
         &self,
         challenge: &E::ScalarField,
@@ -253,16 +266,18 @@ impl<E: Pairing> CCSPerfectRangeProof<E> {
     ) -> (Vec<E::G2>, Vec<PairingOutput<E>>) {
         // y * c
         let yc = params.bb_pk.0 * challenge;
-        // g2 * z_sigma
+        // g2_z_sigma_i = g2 * z_sigma_i
         let g2_z_sigma = multiply_field_elems_with_same_group_elem(
             params.bb_sig_params.g2.into_group(),
             &self.z_sigma,
         );
+        // lhs_i = a_i + e(g1, g2) * z_v_i
         let lhs = cfg_into_iter!(0..self.V.len())
-            .map(|i| self.a[i] - (params.bb_sig_params.g1g2 * self.z_v[i]))
+            .map(|i| self.a[i] + (params.bb_sig_params.g1g2 * self.z_v[i]))
             .collect::<Vec<_>>();
+        // yc_sigma_i = yc + g2_z_sigma_i
         let yc_sigma = cfg_into_iter!(0..g2_z_sigma.len())
-            .map(|i| yc - g2_z_sigma[i])
+            .map(|i| yc + g2_z_sigma[i])
             .collect::<Vec<_>>();
         (yc_sigma, lhs)
     }
@@ -279,6 +294,7 @@ mod tests {
     };
     use blake2::Blake2b512;
     use schnorr_pok::compute_random_oracle_challenge;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn range_proof_for_perfect_range() {
@@ -296,14 +312,19 @@ mod tests {
 
             let comm_key = MemberCommitmentKey::<G1Affine>::generate_using_rng(&mut rng);
 
-            for _ in 0..5 {
-                for l in [10, 15] {
+            for l in [10, 15] {
+                let mut proving_time = Duration::default();
+                let mut verifying_time = Duration::default();
+                let mut verifying_with_rpc_time = Duration::default();
+                let mut proof_size = 0;
+                for _ in 0..5 {
                     // TODO: Combine base and l in outer for loop
                     let max = (base as u64).pow(l);
                     let value = u64::rand(&mut rng) % max;
                     assert!(value < max);
                     let randomness = Fr::rand(&mut rng);
                     let commitment = comm_key.commit(&Fr::from(value), &randomness);
+                    let start = Instant::now();
                     let protocol = CCSPerfectRangeProofProtocol::init_given_base(
                         &mut rng,
                         value,
@@ -328,7 +349,9 @@ mod tests {
                         compute_random_oracle_challenge::<Fr, Blake2b512>(&chal_bytes_prover);
 
                     let proof = protocol.gen_proof(&challenge_prover);
+                    proving_time += start.elapsed();
 
+                    let start = Instant::now();
                     let mut chal_bytes_verifier = vec![];
                     proof
                         .challenge_contribution(
@@ -352,9 +375,11 @@ mod tests {
                             params_with_pairing.clone(),
                         )
                         .unwrap();
+                    verifying_time += start.elapsed();
 
                     let mut pairing_checker =
                         RandomizedPairingChecker::new_using_rng(&mut rng, true);
+                    let start = Instant::now();
                     proof
                         .verify_given_randomized_pairing_checker(
                             &commitment,
@@ -365,7 +390,14 @@ mod tests {
                             &mut pairing_checker,
                         )
                         .unwrap();
+                    assert!(pairing_checker.verify());
+                    verifying_with_rpc_time += start.elapsed();
+
+                    let mut bytes = vec![];
+                    proof.serialize_compressed(&mut bytes).unwrap();
+                    proof_size = bytes.len();
                 }
+                println!("For base {} and max {}, proof size = {}, average proving time = {:?}, average verifying time = {:?} and average verifying time using randomized pairing checker={:?}", base, (base as u64).pow(l), proof_size, proving_time / 5, verifying_time / 5, verifying_with_rpc_time/5);
             }
         }
     }

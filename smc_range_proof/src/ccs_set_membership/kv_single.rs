@@ -5,37 +5,25 @@ use crate::{
     ccs_set_membership::setup::SetMembershipCheckParams, common::MemberCommitmentKey,
     error::SmcRangeProofError,
 };
-use ark_ec::{pairing::Pairing, CurveGroup};
+use ark_ec::pairing::Pairing;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::{io::Write, rand::RngCore, vec::Vec, UniformRand};
-use short_group_sig::weak_bb_sig::SecretKey;
+use schnorr_pok::discrete_log::{PokTwoDiscreteLogs, PokTwoDiscreteLogsProtocol};
+use short_group_sig::{
+    weak_bb_sig::SecretKey,
+    weak_bb_sig_pok_kv::{PoKOfSignatureG1KV, PoKOfSignatureG1KVProtocol},
+};
 
-#[derive(Clone, PartialEq, Eq, Debug, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SetMembershipCheckWithKVProtocol<E: Pairing> {
-    /// The set member that is committed
-    pub member: E::ScalarField,
-    /// Randomness for the commitment
-    pub r: E::ScalarField,
-    /// Randomness used to randomize the signature
-    pub v: E::ScalarField,
-    /// The randomized signature over the committed member
-    pub V: E::G1Affine,
-    pub a: E::G1Affine,
-    pub D: E::G1Affine,
-    pub m: E::ScalarField,
-    pub s: E::ScalarField,
-    pub t: E::ScalarField,
+    pub pok_sig: PoKOfSignatureG1KVProtocol<E::G1Affine>,
+    pub sc: PokTwoDiscreteLogsProtocol<E::G1Affine>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, CanonicalSerialize, CanonicalDeserialize)]
 pub struct SetMembershipCheckWithKVProof<E: Pairing> {
-    /// The randomized signature over the committed member
-    pub V: E::G1Affine,
-    pub a: E::G1Affine,
-    pub D: E::G1Affine,
-    pub z_v: E::ScalarField,
-    pub z_sigma: E::ScalarField,
-    pub z_r: E::ScalarField,
+    pub pok_sig: PoKOfSignatureG1KV<E::G1Affine>,
+    pub sc: PokTwoDiscreteLogs<E::G1Affine>,
 }
 
 impl<E: Pairing> SetMembershipCheckWithKVProtocol<E> {
@@ -46,25 +34,18 @@ impl<E: Pairing> SetMembershipCheckWithKVProtocol<E> {
         comm_key: &MemberCommitmentKey<E::G1Affine>,
         params: &SetMembershipCheckParams<E>,
     ) -> Result<Self, SmcRangeProofError> {
-        let v = E::ScalarField::rand(rng);
+        let sig = params.get_sig_for_member(&member)?;
+        let blinding = E::ScalarField::rand(rng);
         let m = E::ScalarField::rand(rng);
-        let t = E::ScalarField::rand(rng);
-        let s = E::ScalarField::rand(rng);
-        let V = params.get_sig_for_member(&member)?.0 * v;
-        let D = comm_key.commit(&s, &m);
-        // a = V * -s + g1 * t
-        let a = (V * -s + params.bb_sig_params.g1 * t).into_affine();
-        Ok(Self {
+        let pok_sig = PoKOfSignatureG1KVProtocol::init(
+            rng,
+            sig,
             member,
-            r,
-            v,
-            V: V.into(),
-            a,
-            D: D.into(),
-            m,
-            s,
-            t,
-        })
+            Some(blinding),
+            &params.bb_sig_params.g1,
+        );
+        let sc = PokTwoDiscreteLogsProtocol::init(member, blinding, &comm_key.g, r, m, &comm_key.h);
+        Ok(Self { pok_sig, sc })
     }
 
     pub fn challenge_contribution<W: Write>(
@@ -72,46 +53,20 @@ impl<E: Pairing> SetMembershipCheckWithKVProtocol<E> {
         commitment: &E::G1Affine,
         comm_key: &MemberCommitmentKey<E::G1Affine>,
         params: &SetMembershipCheckParams<E>,
-        writer: W,
+        mut writer: W,
     ) -> Result<(), SmcRangeProofError> {
-        Self::compute_challenge_contribution(
-            &self.V, &self.a, &self.D, commitment, comm_key, params, writer,
-        )
+        self.pok_sig
+            .challenge_contribution(&params.bb_sig_params.g1, &mut writer)?;
+        self.sc
+            .challenge_contribution(&comm_key.g, &comm_key.h, commitment, writer)?;
+        Ok(())
     }
 
     pub fn gen_proof(self, challenge: &E::ScalarField) -> SetMembershipCheckWithKVProof<E> {
-        let z_v = self.t - (self.v * challenge);
-        let z_r = self.m - (self.r * challenge);
-        let z_sigma = self.s - (self.member * challenge);
         SetMembershipCheckWithKVProof {
-            V: self.V,
-            a: self.a,
-            D: self.D,
-            z_v,
-            z_r,
-            z_sigma,
+            pok_sig: self.pok_sig.gen_proof(challenge),
+            sc: self.sc.gen_proof(challenge),
         }
-    }
-
-    pub fn compute_challenge_contribution<W: Write>(
-        V: &E::G1Affine,
-        a: &E::G1Affine,
-        D: &E::G1Affine,
-        commitment: &E::G1Affine,
-        comm_key: &MemberCommitmentKey<E::G1Affine>,
-        params: &SetMembershipCheckParams<E>,
-        mut writer: W,
-    ) -> Result<(), SmcRangeProofError> {
-        params.serialize_for_schnorr_protocol_for_kv(&mut writer)?;
-        comm_key.serialize_compressed(&mut writer)?;
-        for sig in &params.sigs {
-            sig.0.serialize_compressed(&mut writer)?;
-        }
-        commitment.serialize_compressed(&mut writer)?;
-        V.serialize_compressed(&mut writer)?;
-        a.serialize_compressed(&mut writer)?;
-        D.serialize_compressed(&mut writer)?;
-        Ok(())
     }
 }
 
@@ -125,17 +80,15 @@ impl<E: Pairing> SetMembershipCheckWithKVProof<E> {
         secret_key: &SecretKey<E::ScalarField>,
     ) -> Result<(), SmcRangeProofError> {
         // Check commitment * challenge + g * z_sigma + h * z_r == D
-        if (*commitment * challenge + comm_key.commit(&self.z_sigma, &self.z_r)).into_affine()
-            != self.D
+        self.pok_sig
+            .verify(challenge, secret_key, &params.bb_sig_params.g1)?;
+        if !self
+            .sc
+            .verify(commitment, &comm_key.g, &comm_key.h, challenge)
         {
             return Err(SmcRangeProofError::InvalidSetMembershipProof);
         }
-        // Check a == V * (challenge * secret_key - z_sigma) + g1 * z_v
-        if self.a
-            != (self.V * (secret_key.0 * challenge - self.z_sigma)
-                + params.bb_sig_params.g1 * self.z_v)
-                .into_affine()
-        {
+        if *self.pok_sig.get_resp_for_message() != self.sc.response1 {
             return Err(SmcRangeProofError::InvalidSetMembershipProof);
         }
         Ok(())
@@ -146,11 +99,13 @@ impl<E: Pairing> SetMembershipCheckWithKVProof<E> {
         commitment: &E::G1Affine,
         comm_key: &MemberCommitmentKey<E::G1Affine>,
         params: &SetMembershipCheckParams<E>,
-        writer: W,
+        mut writer: W,
     ) -> Result<(), SmcRangeProofError> {
-        SetMembershipCheckWithKVProtocol::compute_challenge_contribution(
-            &self.V, &self.a, &self.D, commitment, comm_key, params, writer,
-        )
+        self.pok_sig
+            .challenge_contribution(&params.bb_sig_params.g1, &mut writer)?;
+        self.sc
+            .challenge_contribution(&comm_key.g, &comm_key.h, commitment, writer)?;
+        Ok(())
     }
 }
 
