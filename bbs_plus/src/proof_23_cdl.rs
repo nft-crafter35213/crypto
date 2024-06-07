@@ -1,6 +1,6 @@
-//! Proof of knowledge of BBS signature and corresponding messages as per section 5.2 of the BBS paper with
+//! Proof of knowledge of BBS signature and corresponding messages as per Appendix B of the BBS paper with
 //! slight modification described below.
-//! The paper requires the prover to prove `e(A_bar, X_2) = e (B_bar, g2)` where `A_bar = A * r` and `B_bar = C(m)*r + A_bar*-e`.
+//! In section 5.2, the paper requires the prover to prove `e(A_bar, X_2) = e (B_bar, g2)` where `A_bar = A * r` and `B_bar = C(m)*r + A_bar*-e`.
 //! The prover sends `A_bar`, `B_bar` to the verifier and also proves the knowledge of `r`, `e` and any
 //! messages in `C(m)` in `B_bar`. Here `r` is a random element chosen by the prover on each proof of knowledge.
 //! Above approach has a problem when some messages under 2 signatures need to be proven equal in zero
@@ -134,7 +134,7 @@ impl<E: Pairing> PoKOfSignature23G1Protocol<E> {
         // r3 = 1/r2
         let r3 = r2.inverse().unwrap();
 
-        // b = (e+x) * A = g1 + sum(h_i*m_i) for all i in I
+        // b = (e+x) * A = g1 + sum(h_i*m_i) for all i in I. Called C(m) in the paper
         let b = params.b(messages.iter().enumerate())?;
         // d = b * r2
         let d = b * r2;
@@ -154,7 +154,6 @@ impl<E: Pairing> PoKOfSignature23G1Protocol<E> {
         // of `(e, r1)`, and the second of `(r2, {m_j}_{j \notin D})`. The secret knowledge items are
         // referred to as witnesses, and the public items as instances.
 
-        // let sc_comm_1 = SchnorrCommitment::new(&bases_1, randomness_1);
         let sc_comm_1 = PokTwoDiscreteLogsProtocol::init(
             -signature.e,
             E::ScalarField::rand(rng),
@@ -418,9 +417,10 @@ mod tests {
     use crate::{
         gen_test_PoK_multiple_sigs_with_randomized_pairing_check,
         gen_test_PoK_multiple_sigs_with_same_msg, gen_test_pok_signature_revealed_message,
-        setup::KeypairG2, test_serialization,
+        gen_test_pok_signature_schnorr_response, proof_23::tests::sig_setup, setup::KeypairG2,
+        test_serialization,
     };
-    use ark_bls12_381::Bls12_381;
+    use ark_bls12_381::{Bls12_381, Fr};
     use ark_serialize::CanonicalDeserialize;
     use ark_std::{
         rand::{rngs::StdRng, SeedableRng},
@@ -429,25 +429,6 @@ mod tests {
     use blake2::Blake2b512;
     use schnorr_pok::compute_random_oracle_challenge;
     use std::time::{Duration, Instant};
-
-    type Fr = <Bls12_381 as Pairing>::ScalarField;
-
-    fn sig_setup<R: RngCore>(
-        rng: &mut R,
-        message_count: u32,
-    ) -> (
-        Vec<Fr>,
-        SignatureParams23G1<Bls12_381>,
-        KeypairG2<Bls12_381>,
-        Signature23G1<Bls12_381>,
-    ) {
-        let messages: Vec<Fr> = (0..message_count).map(|_| Fr::rand(rng)).collect();
-        let params = SignatureParams23G1::<Bls12_381>::generate_using_rng(rng, message_count);
-        let keypair = KeypairG2::<Bls12_381>::generate_using_rng_and_bbs23_params(rng, &params);
-        let sig =
-            Signature23G1::<Bls12_381>::new(rng, &messages, &keypair.secret_key, &params).unwrap();
-        (messages, params, keypair, sig)
-    }
 
     #[test]
     fn pok_signature_revealed_message() {
@@ -469,175 +450,7 @@ mod tests {
 
     #[test]
     fn pok_signature_schnorr_response() {
-        // Test response from Schnorr protocol from various messages
-        let mut rng = StdRng::seed_from_u64(0u64);
-        let message_count = 6;
-        let (messages, params, _keypair, sig) = sig_setup(&mut rng, message_count);
-
-        let challenge = Fr::rand(&mut rng);
-
-        // Test response when no hidden message
-        let revealed_indices_1 = BTreeSet::new();
-        let pok_1 = PoKOfSignature23G1Protocol::init(
-            &mut rng,
-            &sig,
-            &params,
-            messages.iter().enumerate().map(|(idx, msg)| {
-                if revealed_indices_1.contains(&idx) {
-                    MessageOrBlinding::RevealMessage(msg)
-                } else {
-                    MessageOrBlinding::BlindMessageRandomly(msg)
-                }
-            }),
-        )
-        .unwrap();
-        let proof_1 = pok_1.gen_proof(&challenge).unwrap();
-        for i in 0..message_count as usize {
-            assert_eq!(
-                *proof_1
-                    .get_resp_for_message(i, &revealed_indices_1)
-                    .unwrap(),
-                proof_1.sc_resp_2.0[i]
-            );
-        }
-
-        // Test response when some messages are revealed
-        let mut revealed_indices_2 = BTreeSet::new();
-        revealed_indices_2.insert(0);
-        revealed_indices_2.insert(2);
-        revealed_indices_2.insert(5);
-        let pok_2 = PoKOfSignature23G1Protocol::init(
-            &mut rng,
-            &sig,
-            &params,
-            messages.iter().enumerate().map(|(idx, msg)| {
-                if revealed_indices_2.contains(&idx) {
-                    MessageOrBlinding::RevealMessage(msg)
-                } else {
-                    MessageOrBlinding::BlindMessageRandomly(msg)
-                }
-            }),
-        )
-        .unwrap();
-        let proof_2 = pok_2.gen_proof(&challenge).unwrap();
-
-        // Getting response for messages that are revealed throws error as they are not included in
-        // the proof of knowledge
-        assert!(proof_2
-            .get_resp_for_message(0, &revealed_indices_2)
-            .is_err());
-        assert!(proof_2
-            .get_resp_for_message(2, &revealed_indices_2)
-            .is_err());
-        assert!(proof_2
-            .get_resp_for_message(5, &revealed_indices_2)
-            .is_err());
-
-        assert_eq!(
-            *proof_2
-                .get_resp_for_message(1, &revealed_indices_2)
-                .unwrap(),
-            proof_2.sc_resp_2.0[0]
-        );
-        assert_eq!(
-            *proof_2
-                .get_resp_for_message(3, &revealed_indices_2)
-                .unwrap(),
-            proof_2.sc_resp_2.0[1]
-        );
-        assert_eq!(
-            *proof_2
-                .get_resp_for_message(4, &revealed_indices_2)
-                .unwrap(),
-            proof_2.sc_resp_2.0[2]
-        );
-
-        let mut revealed_indices_3 = BTreeSet::new();
-        revealed_indices_3.insert(0);
-        revealed_indices_3.insert(3);
-        let pok_3 = PoKOfSignature23G1Protocol::init(
-            &mut rng,
-            &sig,
-            &params,
-            messages.iter().enumerate().map(|(idx, msg)| {
-                if revealed_indices_3.contains(&idx) {
-                    MessageOrBlinding::RevealMessage(msg)
-                } else {
-                    MessageOrBlinding::BlindMessageRandomly(msg)
-                }
-            }),
-        )
-        .unwrap();
-        let proof_3 = pok_3.gen_proof(&challenge).unwrap();
-
-        // Getting response for messages that are revealed throws error as they are not included in
-        // the proof of knowledge
-        assert!(proof_3
-            .get_resp_for_message(0, &revealed_indices_3)
-            .is_err());
-        assert!(proof_3
-            .get_resp_for_message(3, &revealed_indices_3)
-            .is_err());
-
-        assert_eq!(
-            *proof_3
-                .get_resp_for_message(1, &revealed_indices_3)
-                .unwrap(),
-            proof_3.sc_resp_2.0[0]
-        );
-        assert_eq!(
-            *proof_3
-                .get_resp_for_message(2, &revealed_indices_3)
-                .unwrap(),
-            proof_3.sc_resp_2.0[1]
-        );
-        assert_eq!(
-            *proof_3
-                .get_resp_for_message(4, &revealed_indices_3)
-                .unwrap(),
-            proof_3.sc_resp_2.0[2]
-        );
-        assert_eq!(
-            *proof_3
-                .get_resp_for_message(5, &revealed_indices_3)
-                .unwrap(),
-            proof_3.sc_resp_2.0[3]
-        );
-
-        // Reveal one message only
-        for i in 0..message_count as usize {
-            let mut revealed_indices = BTreeSet::new();
-            revealed_indices.insert(i);
-            let pok = PoKOfSignature23G1Protocol::init(
-                &mut rng,
-                &sig,
-                &params,
-                messages.iter().enumerate().map(|(idx, msg)| {
-                    if revealed_indices.contains(&idx) {
-                        MessageOrBlinding::RevealMessage(msg)
-                    } else {
-                        MessageOrBlinding::BlindMessageRandomly(msg)
-                    }
-                }),
-            )
-            .unwrap();
-            let proof = pok.gen_proof(&challenge).unwrap();
-            for j in 0..message_count as usize {
-                if i == j {
-                    assert!(proof.get_resp_for_message(j, &revealed_indices).is_err());
-                } else if i < j {
-                    assert_eq!(
-                        *proof.get_resp_for_message(j, &revealed_indices).unwrap(),
-                        proof.sc_resp_2.0[j - 1]
-                    );
-                } else {
-                    assert_eq!(
-                        *proof.get_resp_for_message(j, &revealed_indices).unwrap(),
-                        proof.sc_resp_2.0[j]
-                    );
-                }
-            }
-        }
+        gen_test_pok_signature_schnorr_response!(sig_setup, PoKOfSignature23G1Protocol, sc_resp_2);
     }
 
     #[test]
