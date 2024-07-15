@@ -73,12 +73,12 @@ impl<G: AffineRepr> MACParams<G> {
             affine_group_element_from_byte_slices!(label, b" : g"),
             affine_group_element_from_byte_slices!(label, b" : h"),
             {
-                let h: Vec<_> = n_projective_group_elements::<G, D>(
+                let g: Vec<_> = n_projective_group_elements::<G, D>(
                     1..message_count + 1,
                     &concat_slices!(label, b" : g_"),
                 )
                 .collect();
-                G::Group::normalize_batch(&h)
+                G::Group::normalize_batch(&g)
             }
         );
 
